@@ -335,6 +335,9 @@ class SongViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _playbackError = MutableStateFlow<String?>(null)
     val playbackError: StateFlow<String?> = _playbackError.asStateFlow()
+    
+    private val _recoveryStatusMessage = MutableStateFlow<String?>(null)
+    val recoveryStatusMessage: StateFlow<String?> = _recoveryStatusMessage.asStateFlow()
 
     private val _onlineSearchResults = MutableStateFlow<List<StreamingItem>>(emptyList())
     val onlineSearchResults: StateFlow<List<StreamingItem>> = _onlineSearchResults.asStateFlow()
@@ -536,6 +539,12 @@ class SongViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     init {
+        viewModelScope.launch {
+            com.example.song.service.MusicService.recoveryFailureEvent.collect { _ ->
+                _recoveryStatusMessage.value = null
+                _playbackError.value = "Song unavailable. Could not find a playable source."
+            }
+        }
         viewModelScope.launch {
             repository.artworkUpdates.collect { (songId, newThumbUrl) ->
                 val current = _currentPlayingSong.value
@@ -1153,15 +1162,31 @@ class SongViewModel(application: Application) : AndroidViewModel(application) {
                                 _duration.value = controller.duration.coerceAtLeast(0L)
                                 _currentPosition.value = controller.currentPosition
                                 _playbackError.value = null
+                                _recoveryStatusMessage.value = null
                             }
                         }
 
                         override fun onPlayerError(error: PlaybackException) {
                             val currentItem = controller.currentMediaItem
-                            val uriString = currentItem?.localConfiguration?.uri?.toString() ?: ""
+                            val uri = currentItem?.localConfiguration?.uri
+                            val uriString = uri?.toString() ?: ""
+                            val query = if (uri != null && uri.isHierarchical) uri.getQueryParameter("query") else null
                             
                             if (uriString.contains("pulse_placeholder:")) {
                                 PulseLogger.log("Masked placeholder error. Resolving JIT...")
+                                return
+                            }
+                            
+                            val isRecoverableSourceError = error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+                                                           error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                                                           error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                                                           error.cause is java.io.EOFException ||
+                                                           error.message?.contains("Source error", ignoreCase = true) == true ||
+                                                           error.message?.contains("Response code", ignoreCase = true) == true
+
+                            if (!query.isNullOrEmpty() && isRecoverableSourceError) {
+                                PulseLogger.log("ViewModel intercepted recoverable JIT error. Suppressing red error state.")
+                                _recoveryStatusMessage.value = "Song unavailable — trying to resolve..."
                                 return
                             }
 

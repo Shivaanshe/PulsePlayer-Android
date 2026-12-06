@@ -110,6 +110,11 @@ class MusicService : MediaSessionService() {
         private const val KEY_LAST_POSITION = "last_played_position"
         private const val FOREGROUND_NOTIFICATION_ID = 1001
         private const val FOREGROUND_CHANNEL_ID = "pulse_media_channel"
+        
+        val recoveryFailureEvent = kotlinx.coroutines.flow.MutableSharedFlow<String>(
+            extraBufferCapacity = 16, 
+            onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST
+        )
     }
 
     private fun startImmediateForegroundNotification() {
@@ -545,8 +550,10 @@ class MusicService : MediaSessionService() {
                     } else query
                 } else query
                 
+                
                 if (actualQuery == query && (query.contains("watch?v=") || query.contains("youtu.be"))) {
                     PulseLogger.log("Auto-recovery FAILED: Cannot retry dead direct URL without metadata.", isError = true)
+                    recoveryFailureEvent.tryEmit(query)
                     return@launch
                 }
                 
@@ -609,11 +616,13 @@ class MusicService : MediaSessionService() {
                     }
                 } else {
                     PulseLogger.log("Auto-recovery FAILED: Could not re-resolve stream for $query", isError = true)
+                    recoveryFailureEvent.tryEmit(query)
                     // No further retries allowed for this dead track
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error during JIT auto-recovery", e)
                 CrashTracker.recordException(e, "JIT auto-recovery failed", mapOf("query" to query))
+                recoveryFailureEvent.tryEmit(query)
             } finally {
                 isRetryingJit = false
             }

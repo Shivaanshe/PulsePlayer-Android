@@ -47,6 +47,7 @@ fun PlayerScreen(
     val duration by viewModel.duration.collectAsState()
     val repeatMode by viewModel.repeatMode.collectAsState()
     val playbackError by viewModel.playbackError.collectAsState()
+    val recoveryStatusMessage by viewModel.recoveryStatusMessage.collectAsState()
 
     var sliderPosition by remember { mutableStateOf<Float?>(null) }
     val configuration = LocalConfiguration.current
