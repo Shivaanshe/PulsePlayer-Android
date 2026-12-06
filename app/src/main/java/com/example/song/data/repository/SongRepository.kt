@@ -743,8 +743,12 @@ class SongRepository(
             null
         }
     }
+    
+    suspend fun updateStreamingItemYoutubeUrl(streamingItemId: Int, newYoutubeUrl: String) = withContext(Dispatchers.IO) {
+        streamingDao.updateYoutubeUrl(streamingItemId, newYoutubeUrl)
+    }
 
-    suspend fun updateStreamingItemThumbnailIfPlaceholder(streamingItemId: Int, newThumbUrl: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun updateStreamingItemThumbnailIfPlaceholder(streamingItemId: Int, newThumbUrl: String, forceUpdate: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         val item = streamingDao.getItemById(streamingItemId) ?: return@withContext false
         
         if (newThumbUrl.isBlank()) return@withContext false
@@ -755,7 +759,7 @@ class SongRepository(
             (item.parentPlaylistUrl != null && currentThumb == streamingDao.getPlaylistByUrl(item.parentPlaylistUrl)?.thumbnailUrl) ||
             (item.parentPlaylistUrl == null && !currentThumb.contains("mzstatic.com") && !currentThumb.contains("ytimg.com") && !currentThumb.contains("googleusercontent.com"))
         
-        if (!isPlaceholder) {
+        if (!isPlaceholder && !forceUpdate) {
             android.util.Log.d("ArtworkBackfill", "[YTDLP-SKIP] \"${item.title}\" already has artwork, keeping existing cover")
             return@withContext false
         }
@@ -844,15 +848,36 @@ class SongRepository(
                 addOption("--yes-playlist")
                 addOption("--playlist-items", "1")
                 addOption("--no-cache-dir")
-                addOption("--extractor-args", "youtube:player-client=android,web")
+                addOption("--extractor-args", "youtube:player-client=tv,web,android")
                 addOption("--sleep-requests", "2")
             }
             
             val videoInfo: VideoInfo = try {
                 YoutubeDL.getInstance().getInfo(infoRequest)
             } catch (e: Exception) {
-                Log.e("SongRepository", "Failed to get video info", e)
-                throw Exception("Failed to get video info: ${e.message}")
+                val errMsg = e.message ?: ""
+                val isSabrError = errMsg.contains("SABR-only streaming experiment") || errMsg.contains("Requested format is not available") || errMsg.contains("This video is not available")
+                
+                if (isSabrError && !actualUrl.startsWith("ytsearch")) {
+                    android.util.Log.w("SongRepository", "YouTube SABR/Unavailable error on direct URL. Retrying as search...", e)
+                    val fallbackQuery = "ytsearch1:${overrideTitle ?: ""} ${overrideArtist ?: ""}".trim()
+                    if (fallbackQuery.length > 10) {
+                        val fallbackRequest = YoutubeDLRequest(fallbackQuery).apply {
+                            addOption("--no-check-certificate")
+                            addOption("--yes-playlist")
+                            addOption("--playlist-items", "1")
+                            addOption("--no-cache-dir")
+                            addOption("--extractor-args", "youtube:player-client=tv,web")
+                            addOption("--sleep-requests", "2")
+                        }
+                        YoutubeDL.getInstance().getInfo(fallbackRequest)
+                    } else {
+                        throw Exception("Failed to get video info: ${e.message}")
+                    }
+                } else {
+                    Log.e("SongRepository", "Failed to get video info", e)
+                    throw Exception("Failed to get video info: ${e.message}")
+                }
             }
 
             if (videoInfo.duration > 1200) { // 20 mins limit
@@ -860,7 +885,7 @@ class SongRepository(
             }
 
             // 2. Create a fresh request for the actual download
-            val downloadRequest = YoutubeDLRequest(url).apply {
+            val downloadRequest = YoutubeDLRequest(videoInfo.webpageUrl ?: url).apply {
                 addOption("--extract-audio")
                 addOption("--audio-format", "mp3")
                 // Use requestId as filename to avoid issues with special characters in titles
@@ -869,7 +894,7 @@ class SongRepository(
                 addOption("--yes-playlist")
                 addOption("--playlist-items", "1")
                 addOption("--no-cache-dir") // Disable cache to prevent old video data reuse
-                addOption("--extractor-args", "youtube:player-client=android,web")
+                addOption("--extractor-args", "youtube:player-client=tv,web,android")
                 addOption("--sleep-requests", "2")
             }
 

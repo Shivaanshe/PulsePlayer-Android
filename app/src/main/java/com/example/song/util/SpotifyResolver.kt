@@ -63,12 +63,25 @@ object SpotifyResolver {
     }
 
     suspend fun resolve(url: String, repository: SongRepository): List<StreamingItem> = withContext(Dispatchers.IO) {
+        val isValidSpotify = url.contains(Regex("/(track|playlist|album)/[a-zA-Z0-9]+"))
+        if (!isValidSpotify) {
+            throw IllegalArgumentException("Please paste a valid Spotify track, album, or playlist link.")
+        }
+
         val isSingleTrack = url.contains("/track/")
 
         // Layer 1: Fetch clean metadata from Spotify API first
         val apiMeta = try {
             PulseLogger.updateTask("Fetching Spotify Meta...")
             repository.resolveSpotifyMetadata(url)
+        } catch (e: retrofit2.HttpException) {
+            if (e.code() == 404 || e.code() == 504) {
+                throw IllegalArgumentException("This Spotify link is unavailable, private, or timed out.")
+            } else {
+                Log.e(TAG, "Spotify API failed", e)
+                CrashTracker.recordException(e, "Spotify API resolution failed", mapOf("spotify_url" to url))
+                null
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Spotify API failed", e)
             CrashTracker.recordException(e, "Spotify API resolution failed", mapOf("spotify_url" to url))

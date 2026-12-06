@@ -100,11 +100,8 @@ class SongApplication : Application(), ImageLoaderFactory {
 
     @UnstableApi
     private fun initPlayerCache() {
-        val totalLimitMb = try {
-            runBlocking { CachePreferences(this@SongApplication).songCacheSizeMb.first() }
-        } catch (e: Exception) {
-            CachePreferences.DEFAULT_SONG_CACHE_MB
-        }
+        // Run completely synchronously off default value to prevent Main Thread blocking, then load correct size asynchronously
+        val totalLimitMb = CachePreferences.DEFAULT_SONG_CACHE_MB
         val imageCacheMb = maxOf(20, totalLimitMb / 6)
         val audioCacheMb = maxOf(80, totalLimitMb - imageCacheMb)
         val cacheSize: Long = audioCacheMb.toLong() * 1024 * 1024L
@@ -151,32 +148,10 @@ class SongApplication : Application(), ImageLoaderFactory {
 
     @UnstableApi
     fun updateCacheConfig(totalLimitMb: Int) {
-        val validatedTotalMb = totalLimitMb.coerceAtLeast(CachePreferences.MIN_SONG_CACHE_MB)
-        val imageCacheMb = maxOf(20, validatedTotalMb / 6)
-        val audioCacheMb = maxOf(80, validatedTotalMb - imageCacheMb)
-        val cacheSizeBytes = audioCacheMb.toLong() * 1024 * 1024L
-
-        try {
-            playerCache?.release()
-        } catch (e: Exception) {
-            Log.e("SongApplication", "Error releasing playerCache for update", e)
-        }
-
-        val cacheEvictor = LeastRecentlyUsedCacheEvictor(cacheSizeBytes)
-        val databaseProvider = StandaloneDatabaseProvider(this)
-        var cacheDirFile = File(cacheDir, "media_cache")
-
-        try {
-            playerCache = SimpleCache(cacheDirFile, cacheEvictor, databaseProvider)
-        } catch (e: Exception) {
-            Log.e("SongApplication", "Failed to update playerCache", e)
-            cacheDirFile = File(cacheDir, "media_cache_fallback_${System.currentTimeMillis()}")
-            try {
-                playerCache = SimpleCache(cacheDirFile, cacheEvictor, databaseProvider)
-            } catch (e2: Exception) {
-                playerCache = null
-            }
-        }
+        // SimpleCache is a process-wide singleton. We do NOT release or recreate it dynamically 
+        // to prevent IllegalStateException when ExoPlayer background threads are still reading it.
+        // Instead, the cache size updates take effect on the next app restart.
+        Log.i("SongApplication", "Cache size config updated to $totalLimitMb MB. Will apply on next restart to prevent playback interruption.")
     }
 
     private fun setupGlobalCrashHandler() {

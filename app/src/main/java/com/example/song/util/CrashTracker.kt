@@ -61,7 +61,20 @@ object CrashTracker {
                 setCustomKey(key, value)
             }
 
-            crashlytics.recordException(throwable)
+            // Skip reporting expected offline network errors
+            val isExpectedNetworkError = throwable is java.net.UnknownHostException ||
+                    throwable is java.net.SocketTimeoutException ||
+                    (throwable is IllegalArgumentException && (throwable.message?.contains("Please paste a valid") == true || throwable.message?.contains("Spotify link is unavailable") == true)) ||
+                    (throwable is retrofit2.HttpException && (throwable.code() == 404 || throwable.code() == 504)) ||
+                    throwable.message?.contains("No address associated with hostname", ignoreCase = true) == true ||
+                    throwable.message?.contains("Unable to resolve host", ignoreCase = true) == true ||
+                    throwable.message?.contains("Network is unreachable", ignoreCase = true) == true ||
+                    throwable.message?.contains("Failed to connect to", ignoreCase = true) == true ||
+                    throwable.cause is java.net.UnknownHostException
+
+            if (!isExpectedNetworkError) {
+                crashlytics.recordException(throwable)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to record exception to Crashlytics", e)
         }

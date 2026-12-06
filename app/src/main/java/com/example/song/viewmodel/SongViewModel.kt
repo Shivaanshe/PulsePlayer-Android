@@ -376,6 +376,9 @@ class SongViewModel(application: Application) : AndroidViewModel(application) {
                 _extractionStatus.value = "Resolving Spotify tracks..."
                 val resolvedItems = try {
                     SpotifyResolver.resolve(preflight.cleanUrl, repository)
+                } catch (e: IllegalArgumentException) {
+                    _extractionError.value = e.message
+                    return@launch
                 } catch (e: Exception) {
                     Log.e("SongViewModel", "SpotifyResolver crashed", e)
                     emptyList()
@@ -712,6 +715,8 @@ class SongViewModel(application: Application) : AndroidViewModel(application) {
                     when {
                         errorMsg.contains("429") -> "YouTube is rate-limiting requests. Please try again in a few minutes."
                         errorMsg.contains("confirm you're not a bot") -> "Bot detection triggered. Try a different link or wait."
+                        errorMsg.contains("Please paste a valid", ignoreCase = true) -> errorMsg
+                        errorMsg.contains("Spotify link is unavailable", ignoreCase = true) -> errorMsg
                         else -> "Extraction failed: $errorMsg"
                     }
                 }

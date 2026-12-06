@@ -180,6 +180,7 @@ object YoutubeStreamHandler {
             }
             attempts++
             try {
+                val startTime = System.currentTimeMillis()
                 val request = YoutubeDLRequest(finalQuery).apply {
                     addOption("--get-id")
                     addOption("--extractor-args", "youtube:player_client=android,mweb")
@@ -196,7 +197,14 @@ object YoutubeStreamHandler {
                     if (isProcessCancelled(processId)) {
                         throw CancellationException("Process $processId was preempted")
                     }
+                    val duration = System.currentTimeMillis() - startTime
+                    Log.w(TAG, "Search attempt $attempts failed for '$cleanQuery' after ${duration}ms: ${e.message}")
                     null
+                }
+                
+                if (response != null) {
+                    val duration = System.currentTimeMillis() - startTime
+                    Log.d(TAG, "Search attempt $attempts completed in ${duration}ms")
                 }
                 coroutineContext.ensureActive()
                 if (isProcessCancelled(processId)) {
@@ -238,13 +246,16 @@ object YoutubeStreamHandler {
             val isSearch = !isDirectUrl || youtubeUrl.contains("ytsearch1:") || youtubeUrl.startsWith("pulse_placeholder:")
             
             val actualUrl = if (isSearch) {
-                val videoId = resolveSearchToId(youtubeUrl, processId)
-                if (videoId != null) "https://www.youtube.com/watch?v=$videoId" else null
+                val cleanQuery = youtubeUrl.removePrefix("pulse_placeholder:")
+                    .replace("ytsearch1:", "", ignoreCase = true)
+                    .replace("official audio", "", ignoreCase = true)
+                    .trim()
+                "ytsearch1:$cleanQuery"
             } else {
                 youtubeUrl
             }
 
-            if (actualUrl == null) return@withContext null
+            if (actualUrl.isBlank()) return@withContext null
 
             val clientConfigs = listOf(
                 "android,mweb",
@@ -266,11 +277,16 @@ object YoutubeStreamHandler {
                             addOption("-f", "bestaudio/ba/b")
                             addOption("--dump-json")
                             addOption("--extractor-args", "youtube:player_client=$clients")
+                            if (isSearch) {
+                                addOption("--no-playlist")
+                                addOption("--playlist-items", "1")
+                            }
                             addOption("--no-check-certificate")
                             addOption("--force-ipv4")
                             addOption("--socket-timeout", "15")
                         }
                         
+                        val startTime = System.currentTimeMillis()
                         val response = try {
                             YoutubeDL.getInstance().execute(request, processId)
                         } catch (e: Exception) {
@@ -278,7 +294,28 @@ object YoutubeStreamHandler {
                             if (isProcessCancelled(processId)) {
                                 throw CancellationException("Process $processId was preempted")
                             }
+                            val duration = System.currentTimeMillis() - startTime
+                            val msg = e.message ?: ""
+                            Log.w(TAG, "Client [$clients] attempt $attempts failed for $actualUrl after ${duration}ms: $msg")
+                            PulseLogger.log("Client [$clients] failed (${duration}ms): ${msg.take(50)}")
+                            
+                            val isPermanentError = msg.contains("account associated with this video has been terminated", ignoreCase = true) ||
+                                                   msg.contains("Video unavailable", ignoreCase = true) ||
+                                                   msg.contains("This video is not available", ignoreCase = true) ||
+                                                   msg.contains("Private video", ignoreCase = true) ||
+                                                   msg.contains("copyright", ignoreCase = true)
+                            
+                            if (isPermanentError) {
+                                Log.e(TAG, "Permanent YouTube error detected: $msg. Aborting resolution for $actualUrl.")
+                                return@withContext null
+                            }
+                            
                             null
+                        }
+                        
+                        if (response != null) {
+                            val duration = System.currentTimeMillis() - startTime
+                            Log.d(TAG, "Client [$clients] attempt $attempts completed in ${duration}ms")
                         }
 
                         coroutineContext.ensureActive()
@@ -290,6 +327,9 @@ object YoutubeStreamHandler {
                         if (!out.isNullOrEmpty()) {
                             val json = JSONObject(out)
                             val directUrl = json.optString("url")
+                            
+                            Log.d(TAG, "Client [$clients] attempt $attempts succeeded | directUrlEmpty=${directUrl.isEmpty()}")
+                            
                             val headers = mutableMapOf<String, String>()
                             
                             // Critical: YouTube requires specific User-Agent for certain clients
@@ -313,12 +353,22 @@ object YoutubeStreamHandler {
                             
                             if (directUrl.isNotEmpty()) {
                                 return@withContext StreamInfo(url = directUrl, headers = headers, videoId = json.optString("id"), thumbnailUrl = thumb.ifEmpty { null })
+                            } else {
+                                Log.w(TAG, "Client [$clients] succeeded but directUrl was empty")
+                                PulseLogger.log("Client [$clients] returned empty audio URL")
+                            }
+                        } else {
+                            Log.w(TAG, "Client [$clients] returned null or empty output (outEmpty=true)")
+                            PulseLogger.log("Client [$clients] returned no data")
+                            if (isSearch) {
+                                Log.w(TAG, "Search query returned empty output, aborting early.")
+                                return@withContext null
                             }
                         }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        Log.w(TAG, "Stream info attempt $attempts ($clients) failed", e)
+                        Log.w(TAG, "Stream info attempt $attempts ($clients) failed with exception: ${e.message}", e)
                     }
                     if (attempts < 2) {
                         coroutineContext.ensureActive()

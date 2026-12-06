@@ -82,6 +82,7 @@ class MusicService : MediaSessionService() {
         val url: String,
         val headers: Map<String, String>,
         val artwork: ByteArray?,
+        val videoId: String? = null,
         val timestamp: Long = System.currentTimeMillis()
     ) {
         fun isExpired(): Boolean {
@@ -227,9 +228,50 @@ class MusicService : MediaSessionService() {
                 .setCache(cache)
                 .setUpstreamDataSourceFactory(resolvingDataSourceFactory)
                 .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-            DefaultMediaSourceFactory(cacheDataSourceFactory)
+                
+            val safeDataSourceFactory = androidx.media3.datasource.DataSource.Factory {
+                val cacheDs = cacheDataSourceFactory.createDataSource()
+                val upstreamDs = resolvingDataSourceFactory.createDataSource()
+                var usingUpstreamFallback = false
+
+                object : androidx.media3.datasource.DataSource {
+                    override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) {
+                        cacheDs.addTransferListener(transferListener)
+                        upstreamDs.addTransferListener(transferListener)
+                    }
+
+                    override fun open(dataSpec: DataSpec): Long {
+                        return try {
+                            cacheDs.open(dataSpec)
+                        } catch (e: IllegalStateException) {
+                            PulseLogger.log("SimpleCache threw IllegalStateException (likely released mid-stream). Falling back to upstream HttpDataSource.", isError = true)
+                            usingUpstreamFallback = true
+                            upstreamDs.open(dataSpec)
+                        }
+                    }
+
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        if (usingUpstreamFallback) return upstreamDs.read(buffer, offset, length)
+                        return try {
+                            cacheDs.read(buffer, offset, length)
+                        } catch (e: IllegalStateException) {
+                            throw java.io.IOException("SimpleCache IllegalStateException during read", e)
+                        }
+                    }
+
+                    override fun getUri(): Uri? {
+                        return if (usingUpstreamFallback) upstreamDs.uri else cacheDs.uri
+                    }
+
+                    override fun close() {
+                        try { cacheDs.close() } catch (_: Exception) {}
+                        try { upstreamDs.close() } catch (_: Exception) {}
+                    }
+                }
+            }
+            DefaultMediaSourceFactory(safeDataSourceFactory).setLoadErrorHandlingPolicy(androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy(1))
         } else {
-            DefaultMediaSourceFactory(resolvingDataSourceFactory)
+            DefaultMediaSourceFactory(resolvingDataSourceFactory).setLoadErrorHandlingPolicy(androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy(1))
         }
 
         val audioAttributes = androidx.media3.common.AudioAttributes.Builder()
@@ -311,7 +353,8 @@ class MusicService : MediaSessionService() {
 
             override fun onPlayerError(error: PlaybackException) {
                 val currentMediaItem = player.currentMediaItem
-                val query = currentMediaItem?.localConfiguration?.uri?.getQueryParameter("query")
+                val uri = currentMediaItem?.localConfiguration?.uri
+                val query = if (uri != null && uri.isHierarchical) uri.getQueryParameter("query") else uri?.toString()
                 
                 val errorString = error.stackTraceToString()
                 val isRecoverableIoError = error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
@@ -331,7 +374,7 @@ class MusicService : MediaSessionService() {
                     Log.e("MusicService", "Engine error: ${error.message}", error)
                 }
                 
-                if (!query.isNullOrEmpty() && isSourceOrNetworkError(error)) {
+                if (!query.isNullOrEmpty() && isSourceOrNetworkError(error) && currentMediaItem != null) {
                     PulseLogger.log("Source/network error for JIT track: $query. Invalidating cache & re-resolving...")
                     resolvedCache.remove(query)
                     attemptJitRetryAndRecovery(query, currentMediaItem)
@@ -472,17 +515,93 @@ class MusicService : MediaSessionService() {
                 PulseLogger.log("Auto-recovery: Re-resolving stream for $query")
                 val artworkUrl = mediaItem.mediaMetadata.extras?.getString("custom_artwork_url") ?: ""
                 val mediaId = mediaItem.mediaId
-                val freshData = performResolution(query, artworkUrl, mediaId, isPriority = true)
+                
+                // Fallback to ytsearch if a direct watch URL permanently failed
+                val actualQuery = if (query.contains("watch?v=") || query.contains("youtu.be")) {
+                    val rawTitle = mediaItem.mediaMetadata.title?.toString() ?: ""
+                    val rawArtist = mediaItem.mediaMetadata.artist?.toString() ?: ""
+                    if (rawTitle.isNotBlank()) {
+                        var cleanTitle = rawTitle.substringBefore("||").substringBefore("|").trim()
+                        cleanTitle = cleanTitle.replace(Regex("(?i)\\b(full song|lyrics video|official video|official audio|lyric video|music video)\\b"), "")
+                        cleanTitle = cleanTitle.replace(Regex("\\[(.*?)]"), "").replace(Regex("\\((.*?)\\)"), "")
+                        cleanTitle = cleanTitle.replace(Regex("\\s+"), " ").trim()
+                        
+                        val words = cleanTitle.split(" ")
+                        if (words.size > 6) {
+                            cleanTitle = words.take(6).joinToString(" ")
+                        }
+                        
+                        var cleanArtist = rawArtist
+                        val isNoisyArtist = cleanArtist.contains("@") || cleanArtist.contains("shorts", ignoreCase = true) || cleanArtist.contains("official", ignoreCase = true) || cleanArtist == "Unknown Artist"
+                        if (isNoisyArtist || cleanTitle.contains("-")) {
+                            cleanArtist = ""
+                        }
+                        
+                        if (cleanTitle.isNotBlank()) {
+                            val fallbackSearch = "ytsearch1:$cleanTitle $cleanArtist".trim()
+                            PulseLogger.log("Direct URL failed. Falling back to search: $fallbackSearch")
+                            fallbackSearch
+                        } else query
+                    } else query
+                } else query
+                
+                if (actualQuery == query && (query.contains("watch?v=") || query.contains("youtu.be"))) {
+                    PulseLogger.log("Auto-recovery FAILED: Cannot retry dead direct URL without metadata.", isError = true)
+                    return@launch
+                }
+                
+                val freshData = performResolution(actualQuery, artworkUrl, mediaId, isPriority = true)
 
                 if (freshData != null) {
-                    resolvedCache[query] = freshData
-                    PulseLogger.log("Auto-recovery SUCCESS: Fresh URL obtained for $query. Resuming playback...")
+                    resolvedCache[actualQuery] = freshData
+                    if (actualQuery != query) {
+                        resolvedCache[query] = freshData
+                        if (!freshData.videoId.isNullOrBlank()) {
+                            val recoveredWatchUrl = "https://www.youtube.com/watch?v=${freshData.videoId}"
+                            val parsedMediaId = mediaId.toIntOrNull()
+                            if (parsedMediaId != null && parsedMediaId >= 1_000_000) {
+                                val streamingItemId = parsedMediaId - 1_000_000
+                                SongApplication.getInstance().repository.updateStreamingItemYoutubeUrl(streamingItemId, recoveredWatchUrl)
+                                PulseLogger.log("Successfully persisted recovered URL to database.")
+                            }
+                        }
+                    }
+                    PulseLogger.log("Auto-recovery SUCCESS: Fresh URL obtained. Resuming playback...")
 
                     withContext(Dispatchers.Main) {
                         if (player.mediaItemCount > 0) {
                             val currentIndex = player.currentMediaItemIndex
                             val currentPos = player.currentPosition
-
+                            
+                            // Swap out the stale URL in the MediaItem with the fresh search query so next time it hits cache
+                            val newUri = Uri.parse("https://pulse.music/resolve?query=${Uri.encode(actualQuery)}&artwork_url=${Uri.encode(artworkUrl)}")
+                            
+                            val newExtras = player.getMediaItemAt(currentIndex).mediaMetadata.extras?.let { Bundle(it) } ?: Bundle()
+                            var finalArtworkUri = player.getMediaItemAt(currentIndex).mediaMetadata.artworkUri
+                            
+                            val resolvedArtBytes = freshData.artwork
+                            if (resolvedArtBytes != null && resolvedArtBytes.isNotEmpty()) {
+                                if (mediaId.toIntOrNull() != null && mediaId.toInt() >= 1_000_000) {
+                                    val trackId = mediaId.toInt() - 1_000_000
+                                    val dbItem = SongApplication.getInstance().repository.getStreamingItemsByIdsSync(listOf(trackId)).firstOrNull()
+                                    if (dbItem != null && !dbItem.thumbnailUrl.isNullOrBlank() && dbItem.thumbnailUrl != artworkUrl) {
+                                        finalArtworkUri = Uri.parse(dbItem.thumbnailUrl)
+                                        newExtras.putString("custom_artwork_url", dbItem.thumbnailUrl)
+                                    }
+                                }
+                            }
+                            
+                            val newItem = player.getMediaItemAt(currentIndex).buildUpon()
+                                .setUri(newUri)
+                                .setMediaMetadata(
+                                    player.getMediaItemAt(currentIndex).mediaMetadata.buildUpon()
+                                        .setArtworkUri(finalArtworkUri)
+                                        .setExtras(newExtras)
+                                        .build()
+                                )
+                                .build()
+                            
+                            player.replaceMediaItem(currentIndex, newItem)
                             player.prepare()
                             player.seekTo(currentIndex, currentPos)
                             player.play()
@@ -490,6 +609,7 @@ class MusicService : MediaSessionService() {
                     }
                 } else {
                     PulseLogger.log("Auto-recovery FAILED: Could not re-resolve stream for $query", isError = true)
+                    // No further retries allowed for this dead track
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error during JIT auto-recovery", e)
@@ -511,7 +631,7 @@ class MusicService : MediaSessionService() {
         
         if (isLocalFile) {
             val artworkBytes = fetchImageAsByteArray(artworkUrl)
-            return@withContext ResolvedData(Uri.fromFile(File(query)).toString(), emptyMap(), artworkBytes)
+            return@withContext ResolvedData(Uri.fromFile(File(query)).toString(), emptyMap(), artworkBytes, null)
         }
 
         if (isPriority) {
@@ -538,19 +658,27 @@ class MusicService : MediaSessionService() {
             }
             
             if (info != null) {
-                val art = artworkDeferred.await()
+                var art = artworkDeferred.await()
+                val initialArtMissing = art == null || art.isEmpty()
+                
+                if (initialArtMissing && !info.thumbnailUrl.isNullOrBlank()) {
+                    val fallbackArt = fetchImageAsByteArray(info.thumbnailUrl)
+                    art = fallbackArt
+                }
+                
                 if (info.thumbnailUrl != null) {
                     val parsedMediaId = mediaId?.toIntOrNull()
                     if (parsedMediaId != null && parsedMediaId >= 1_000_000) {
                         val streamingItemId = parsedMediaId - 1_000_000
-                        val updated = SongApplication.getInstance().repository.updateStreamingItemThumbnailIfPlaceholder(streamingItemId, info.thumbnailUrl)
+                        val forceUpdate = initialArtMissing && info.thumbnailUrl.isNotBlank()
+                        val updated = SongApplication.getInstance().repository.updateStreamingItemThumbnailIfPlaceholder(streamingItemId, info.thumbnailUrl, forceUpdate)
                         if (updated) {
                             val freshArt = fetchImageAsByteArray(info.thumbnailUrl)
-                            return@withContext ResolvedData(info.url, info.headers, freshArt)
+                            return@withContext ResolvedData(info.url, info.headers, freshArt ?: art, info.videoId)
                         }
                     }
                 }
-                return@withContext ResolvedData(info.url, info.headers, art)
+                return@withContext ResolvedData(info.url, info.headers, art, info.videoId)
             } else {
                 artworkDeferred.cancel()
                 return@withContext null
